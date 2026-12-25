@@ -23,8 +23,8 @@ sensor's width x height that the mode covers.
 | 640x224 | 100% x 47%   | -         | 29.8        |
 | 640x480 | full         | 2 to 14.3 | 14.3        |
 
-No frames are lost at these rates, see change 4. The stock driver slows down as
-the light gets lower. Modes up to 320x240 go
+No frames are lost at these rates, except at sudden scene changes, see change 4.
+The stock driver slows down as the light gets lower. Modes up to 320x240 go
 through the bridge's 2:1 scaler, the others are unscaled.
 
 **640x480 at 30 fps is not possible with this hardware.** The bridge gives the
@@ -47,18 +47,20 @@ The ZC0301Plus data sheet has the same limit: "VGA @ 15fps, CIF/SIF up to 30".
    memory, only a small FIFO, so each row of blocks must go over USB (768
    bytes/ms) in the time its lines are read. At JPEG quality 75 a detailed scene
    needs more than that in every mode. The driver only reacted to overflows, by
-   lowering a register that has no effect in the range used. Now:
-   - The default is quality 50, which fits in all the scaled modes even with
-     noise on the whole picture.
-   - At that quality the unscaled modes also drop more of the fine detail, and
-     have no edge enhancement, so they are a bit softer.
-   - If that is still too much (small text or noise all over the picture, from
-     416x304 up), the frame rate goes down instead: to 26 fps in 640x224 and
-     12.5 fps in 640x480 at worst. A sudden change to such a scene may still
-     lose a few frames in the first second.
+   lowering a register that has no effect in the range used. Now the quality
+   follows the scene:
+   - The driver measures the USB load of each frame, and uses the best of six
+     quality levels that fits, from 50 to 87. Ordinary scenes get 75 or 87. It
+     goes down within a frame or two, and up in steps of 0.1 s or more.
+   - If even the lowest level is too much (small text or noise all over the
+     picture, in the 640 wide modes), the frame rate goes down instead: to 26 fps
+     in 640x224 and 12.5 fps in 640x480 at worst.
+   - A sudden change from a plain picture to such a scene can still cost one or
+     two frames, or a few more in the 640 wide modes.
 
-   For the previous picture quality, with the risk of losing frames:
-   `v4l2-ctl -c compression_quality=75`.
+   `compression_quality` is the highest quality to use, 87 by default. For fewer
+   lost frames at such changes, with visible blocks in the picture:
+   `v4l2-ctl -c compression_quality=50`.
 5. **Back to back frames were glued together.** The parser only knew a frame
    end at the end of a packet and a frame start at the start of one. When the
    camera is late both are in the middle of the same packet. This broke 1.5% of
@@ -124,6 +126,13 @@ when the application has none free.
 - Bridge register 0x08: bits 1-2 = quantization tables (0: quality 50, 1: 75),
   bit 0 = keep more small coefficients (same tables), bit 3 = no color (needs a
   JPEG header with one component).
+- A change of register 0x08 is used from the next frame on, never within one.
+  Bytes 10-11 of the header of each frame tell the tables it was made with (0:
+  50, 1: 75, 2: 87), so the JPEG header can always match.
+- Data needed with register 0x08 at 0 to 5, about the same ratios in all scenes:
+  17 (no edge enhancement), 20, 29, 33, 47, 53.
+- After a FIFO overflow the camera sends nothing until the next frame, which is
+  a good one again if it fits.
 - Bridge register 0x1c5: bit 0 = edge enhancement, about 10% of the frame size.
 - The last 2 bytes of the header of each frame are a timestamp in ms, handy to
   find lost frames. The sequence number does not count them.

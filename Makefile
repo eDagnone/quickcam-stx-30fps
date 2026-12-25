@@ -21,7 +21,7 @@ checked: all
 
 # Permanent install for all kernels, rebuilt by DKMS when they are updated.
 DKMS_NAME := gspca-zc3xx-stx
-DKMS_VER := 1.1
+DKMS_VER := 1.2
 DKMS_SRC := /usr/src/$(DKMS_NAME)-$(DKMS_VER)
 install:
 	install -d $(DKMS_SRC)/tools
