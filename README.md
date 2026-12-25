@@ -98,8 +98,18 @@ After a change, raise the version in `dkms.conf` and `Makefile`, or run
 
 Applications have to ask for a fast mode; many default to 640x480:
 
-    ffplay -f v4l2 -framerate 30 -video_size 416x304 /dev/video0
-    ffplay -f v4l2 -framerate 60 -video_size 208x152 /dev/video0
+    mpv av://v4l2:/dev/video0 --profile=low-latency --untimed \
+        --opengl-swapinterval=0 --vulkan-swap-mode=mailbox --geometry=768x576 \
+        --demuxer-lavf-o=input_format=mjpeg,video_size=208x152,framerate=60
+
+Other fast modes are `video_size=416x304,framerate=30` and
+`video_size=128x96,framerate=122`. A screen can not show more frames than its
+refresh rate, so the last one needs more than 120 Hz.
+
+Do not judge the frame rate with `ffplay`: it draws at most about 98 fps, as it
+sleeps 10 ms between frames, and drops the others (`fd=` in its status line). It
+drew 85 of 122 fps, and 53 of 60 fps. `mpv` with the options above draws them
+all. `tools/fps.sh` measures the capture without a player.
 
 At 60 fps and more, ask for plenty of buffers (up to 32): frames are dropped
 when the application has none free.
