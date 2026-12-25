@@ -109,3 +109,9 @@ when the application has none free.
   until a USB reset. The driver stays on setting 6, as the stock one does.
 - Only tested on one camera. For other sensors, only the back off of change 4
   and the parser of change 5 are different.
+
+## License
+
+GPL-2.0, see [LICENSE](LICENSE), as for the Linux kernel driver this is based on,
+by Michel Xhaard, Jean-Francois Moine and others. Some files also allow later
+versions, see their SPDX lines.
