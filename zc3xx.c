@@ -37,6 +37,7 @@ struct sd {
 	struct v4l2_ctrl *plfreq;
 	struct v4l2_ctrl *sharpness;
 	struct v4l2_ctrl *jpegqual;
+	struct v4l2_ctrl *dynfps;	/* HV7131R: may AE lower the frame rate? */
 
 	struct work_struct work;
 
@@ -86,6 +87,38 @@ static const struct v4l2_pix_format vga_mode[] = {
 		.sizeimage = 640 * 480 * 3 / 8 + 590,
 		.colorspace = V4L2_COLORSPACE_JPEG,
 		.priv = 0},
+};
+
+/*
+ * HV7131R modes. The bridge clocks the sensor at 24 MHz only when its 2:1
+ * scaler is on, and at 12 MHz otherwise, so the full 640x480 array can not be
+ * read faster than 14.3 fps unscaled. A smaller sensor window can: these add
+ * unscaled modes cropped from the center, and a 320x224 mode that trims a few
+ * lines from the scaled one to reach 30 fps.
+ *
+ * priv: 1 = scaled, 0 = unscaled (same meaning as in vga_mode)
+ */
+#define HV7131R_MODE(w, h, scaled) \
+	{w, h, V4L2_PIX_FMT_JPEG, V4L2_FIELD_NONE, \
+		.bytesperline = w, \
+		.sizeimage = w * h * 3 / 8 + 590, \
+		.colorspace = V4L2_COLORSPACE_JPEG, \
+		.priv = scaled}
+static const struct v4l2_pix_format hv7131r_mode[] = {
+	HV7131R_MODE(320, 224, 1),
+	HV7131R_MODE(320, 240, 1),
+	HV7131R_MODE(352, 288, 0),
+	HV7131R_MODE(416, 304, 0),
+	HV7131R_MODE(640, 480, 0),
+};
+
+/* frame rates of the above, see hv7131r_frame_clocks() */
+static const struct framerates hv7131r_framerates[] = {
+	{ .rates = (const u8[]) {30}, .nrates = 1 },
+	{ .rates = (const u8[]) {28}, .nrates = 1 },
+	{ .rates = (const u8[]) {35}, .nrates = 1 },
+	{ .rates = (const u8[]) {30}, .nrates = 1 },
+	{ .rates = (const u8[]) {14}, .nrates = 1 },
 };
 
 static const struct v4l2_pix_format broken_vga_mode[] = {
@@ -5795,6 +5828,11 @@ static void setexposure(struct gspca_dev *gspca_dev, s32 val)
 	}
 }
 
+static bool is_scaled(struct gspca_dev *gspca_dev)
+{
+	return gspca_dev->cam.cam_mode[gspca_dev->curr_mode].priv;
+}
+
 static void setquality(struct gspca_dev *gspca_dev)
 {
 	struct sd *sd = (struct sd *) gspca_dev;
@@ -5802,14 +5840,105 @@ static void setquality(struct gspca_dev *gspca_dev)
 	reg_w(gspca_dev, sd->reg08, ZC3XX_R008_CLOCKSETTING);
 }
 
+struct hv7131r_window {
+	u16 width, height;	/* read from the sensor, with margins */
+	u16 out_width, out_height; /* without margins, before scaling */
+};
+
+static void hv7131r_get_window(struct gspca_dev *gspca_dev,
+			       struct hv7131r_window *win)
+{
+	const struct v4l2_pix_format *pix =
+			&gspca_dev->cam.cam_mode[gspca_dev->curr_mode];
+	int margin = pix->priv ? 8 : 6;	/* as in the 640x480/320x240 tables */
+
+	win->out_width = pix->width << pix->priv;
+	win->out_height = pix->height << pix->priv;
+	win->width = win->out_width + margin;
+	win->height = win->out_height + margin;
+}
+
+/*
+ * Sensor clocks per frame, from the data sheet, for SCTRA = 0x0c (black level
+ * calibration on, vblank of 8 in clocks) and hblank = 208, which is the lowest
+ * value the sensor accepts. The clock is 12 MHz when scaling, else 6 MHz.
+ * An integration time longer than this stretches the frame.
+ */
+static u32 hv7131r_frame_clocks(const struct hv7131r_window *win)
+{
+	return (win->height + 2) * (win->width + 208) + 4 * (208 + 512) + 8;
+}
+
+/* Set the window for the current mode. The init tables have it at full size */
+static void hv7131r_set_window(struct gspca_dev *gspca_dev)
+{
+	struct hv7131r_window win;
+	u16 x, y;
+
+	hv7131r_get_window(gspca_dev, &win);
+	x = ((648 - win.width) / 2) & ~1;	/* even to keep the Bayer order */
+	y = ((488 - win.height) / 2) & ~1;
+
+	/* bridge: frame and window size */
+	reg_w(gspca_dev, win.out_width >> 8, ZC3XX_R003_FRAMEWIDTHHIGH);
+	reg_w(gspca_dev, win.out_width & 0xff, ZC3XX_R004_FRAMEWIDTHLOW);
+	reg_w(gspca_dev, win.out_height >> 8, ZC3XX_R005_FRAMEHEIGHTHIGH);
+	reg_w(gspca_dev, win.out_height & 0xff, ZC3XX_R006_FRAMEHEIGHTLOW);
+	reg_w(gspca_dev, win.height >> 8, ZC3XX_R09B_WINHEIGHTHIGH);
+	reg_w(gspca_dev, win.height & 0xff, ZC3XX_R09C_WINHEIGHTLOW);
+	reg_w(gspca_dev, win.width >> 8, ZC3XX_R09D_WINWIDTHHIGH);
+	reg_w(gspca_dev, win.width & 0xff, ZC3XX_R09E_WINWIDTHLOW);
+
+	/* bridge: auto exposure and white balance window, 16 pixels units */
+	reg_w(gspca_dev, 0x05 * win.out_width / 640, ZC3XX_R181_WINXSTART);
+	reg_w(gspca_dev, 0x0f * win.out_width / 640, ZC3XX_R182_WINXWIDTH);
+	reg_w(gspca_dev, win.out_width / 16, ZC3XX_R183_WINXCENTER);
+	reg_w(gspca_dev, 0x05 * win.out_height / 480, ZC3XX_R184_WINYSTART);
+	reg_w(gspca_dev, 0x0a * win.out_height / 480, ZC3XX_R185_WINYWIDTH);
+	reg_w(gspca_dev, win.out_height / 16, ZC3XX_R186_WINYCENTER);
+
+	/* sensor */
+	i2c_write(gspca_dev, 0x10, y >> 8, 0x00);
+	i2c_write(gspca_dev, 0x11, y & 0xff, 0x00);
+	i2c_write(gspca_dev, 0x12, x >> 8, 0x00);
+	i2c_write(gspca_dev, 0x13, x & 0xff, 0x00);
+	i2c_write(gspca_dev, 0x14, win.height >> 8, 0x00);
+	i2c_write(gspca_dev, 0x15, win.height & 0xff, 0x00);
+	i2c_write(gspca_dev, 0x16, win.width >> 8, 0x00);
+	i2c_write(gspca_dev, 0x17, win.width & 0xff, 0x00);
+}
+
+/*
+ * Longest exposure, in sensor clocks, that keeps the frame rate. With a
+ * flicker filter it has to be a multiple of the flicker period; accept a frame
+ * up to 1% longer if that gives one more period.
+ */
+static u32 hv7131r_max_exposure(struct gspca_dev *gspca_dev, s32 freq)
+{
+	struct hv7131r_window win;
+	u32 clk = is_scaled(gspca_dev) ? 12000000 : 6000000;
+	u32 max, step;
+
+	hv7131r_get_window(gspca_dev, &win);
+	max = hv7131r_frame_clocks(&win);
+	if (freq == V4L2_CID_POWER_LINE_FREQUENCY_DISABLED)
+		return max;
+	step = clk / (freq == V4L2_CID_POWER_LINE_FREQUENCY_50HZ ? 100 : 120);
+	return (max + max / 100) / step * step;
+}
+
 /* Matches the sensor's internal frame rate to the lighting frequency.
  * Valid frequencies are:
  *	50Hz, for European and Asian lighting (default)
  *	60Hz, for American lighting
  *	0 = No Flicker (for outdoor usage)
+ *
+ * dynfps: let the auto exposure lower the frame rate (HV7131R only). This may
+ * run with the control handler locked, so do not use v4l2_ctrl_g_ctrl() here.
  */
-static void setlightfreq(struct gspca_dev *gspca_dev, s32 val)
+static void setlightfreq(struct gspca_dev *gspca_dev, s32 val, bool dynfps)
 {
+	u32 limit;
 	struct sd *sd = (struct sd *) gspca_dev;
 	int i, mode;
 	const struct usb_action *zc3_freq;
@@ -5918,6 +6047,16 @@ static void setlightfreq(struct gspca_dev *gspca_dev, s32 val)
 	case SENSOR_PAS202B:
 		reg_w(gspca_dev, 0x00, 0x01a7);
 		break;
+	case SENSOR_HV7131R:
+		/* the limits in the tables go down to 4 fps, or 2 at 640x480 */
+		if (dynfps)
+			break;
+		limit = hv7131r_max_exposure(gspca_dev, val);
+		reg_w(gspca_dev, limit >> 16, ZC3XX_R190_EXPOSURELIMITHIGH);
+		reg_w(gspca_dev, (limit >> 8) & 0xff,
+		      ZC3XX_R191_EXPOSURELIMITMID);
+		reg_w(gspca_dev, limit & 0xff, ZC3XX_R192_EXPOSURELIMITLOW);
+		break;
 	}
 }
 
@@ -5939,11 +6078,18 @@ static void transfer_update(struct work_struct *work)
 {
 	struct sd *sd = container_of(work, struct sd, work);
 	struct gspca_dev *gspca_dev = &sd->gspca_dev;
-	int change, good;
+	int change, good, wait;
 	u8 reg07, reg11;
 
 	/* reg07 gets set to 0 by sd_start before starting us */
 	reg07 = 0;
+
+	/*
+	 * Number of polls without overflow before allowing more bytes. An
+	 * overflow costs a few frames, so when relaxing leads to one, wait
+	 * longer before trying again (1 s, doubling up to 64 s).
+	 */
+	wait = 10;
 
 	good = 0;
 	while (1) {
@@ -5967,6 +6113,8 @@ static void transfer_update(struct work_struct *work)
 		change = reg11 & 0x01;
 		if (change) {				/* overflow */
 			good = 0;
+			if (wait < 640)
+				wait *= 2;
 
 			if (reg07 == 0) /* Bit Rate Control not enabled? */
 				reg07 = 0x32; /* Allow 98 bytes / unit */
@@ -5976,7 +6124,7 @@ static void transfer_update(struct work_struct *work)
 				change = 0;
 		} else {				/* no overflow */
 			good++;
-			if (good >= 10) {
+			if (good >= wait) {
 				good = 0;
 				if (reg07) { /* BRC enabled? */
 					change = 1;
@@ -6395,7 +6543,11 @@ static int zcxx_s_ctrl(struct v4l2_ctrl *ctrl)
 			setexposure(gspca_dev, sd->exposure->val);
 		break;
 	case V4L2_CID_POWER_LINE_FREQUENCY:
-		setlightfreq(gspca_dev, ctrl->val);
+		setlightfreq(gspca_dev, ctrl->val,
+			     sd->dynfps && sd->dynfps->cur.val);
+		break;
+	case V4L2_CID_EXPOSURE_AUTO_PRIORITY:
+		setlightfreq(gspca_dev, sd->plfreq->cur.val, ctrl->val);
 		break;
 	case V4L2_CID_SHARPNESS:
 		setsharpness(gspca_dev, ctrl->val);
@@ -6439,7 +6591,7 @@ static int sd_init_controls(struct gspca_dev *gspca_dev)
 	};
 
 	gspca_dev->vdev.ctrl_handler = hdl;
-	v4l2_ctrl_handler_init(hdl, 8);
+	v4l2_ctrl_handler_init(hdl, 9);
 	sd->brightness = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
 			V4L2_CID_BRIGHTNESS, 0, 255, 1, 128);
 	sd->contrast = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
@@ -6466,6 +6618,9 @@ static int sd_init_controls(struct gspca_dev *gspca_dev)
 			V4L2_CID_JPEG_COMPRESSION_QUALITY,
 			jpeg_qual[0], jpeg_qual[ARRAY_SIZE(jpeg_qual) - 1], 1,
 			jpeg_qual[REG08_DEF >> 1]);
+	if (sd->sensor == SENSOR_HV7131R)
+		sd->dynfps = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
+			V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1, 0);
 	if (hdl->error) {
 		pr_err("Could not initialize controls\n");
 		return hdl->error;
@@ -6654,6 +6809,18 @@ static int sd_init(struct gspca_dev *gspca_dev)
 		break;
 	}
 
+	if (sd->sensor == SENSOR_HV7131R) {
+		cam->cam_mode = hv7131r_mode;
+		cam->nmodes = ARRAY_SIZE(hv7131r_mode);
+		cam->mode_framerates = hv7131r_framerates;
+		/*
+		 * Frames are timestamped and delivered when an URB completes.
+		 * The default of 32 ms per URB makes a steady 33 ms period
+		 * stutter between 32 and 64 ms.
+		 */
+		cam->npkt = 8;
+	}
+
 	/* switch off the led */
 	reg_w(gspca_dev, 0x01, 0x0000);
 	return gspca_dev->usb_err;
@@ -6663,6 +6830,9 @@ static int sd_pre_start(struct gspca_dev *gspca_dev)
 {
 	struct sd *sd = (struct sd *) gspca_dev;
 	gspca_dev->cam.needs_full_bandwidth = (sd->reg08 >= 4) ? 1 : 0;
+	/* at 30 fps the estimated bandwidth is too low for detailed scenes */
+	if (sd->sensor == SENSOR_HV7131R)
+		gspca_dev->cam.needs_full_bandwidth = 1;
 	return 0;
 }
 
@@ -6670,6 +6840,7 @@ static int sd_start(struct gspca_dev *gspca_dev)
 {
 	struct sd *sd = (struct sd *) gspca_dev;
 	int mode;
+	s32 exposure, freq;
 	static const struct usb_action *init_tb[SENSOR_MAX][2] = {
 	[SENSOR_ADCM2700] =
 			{adcm2700_Initial, adcm2700_InitialScale},
@@ -6726,6 +6897,8 @@ static int sd_start(struct gspca_dev *gspca_dev)
 		break;
 	}
 	usb_exchange(gspca_dev, init_tb[sd->sensor][mode]);
+	if (sd->sensor == SENSOR_HV7131R)
+		hv7131r_set_window(gspca_dev);
 
 	switch (sd->sensor) {
 	case SENSOR_ADCM2700:
@@ -6797,7 +6970,8 @@ static int sd_start(struct gspca_dev *gspca_dev)
 	/* Start with BRC disabled, transfer_update will enable it if needed */
 	reg_w(gspca_dev, 0x00, 0x0007);
 	if (sd->plfreq)
-		setlightfreq(gspca_dev, v4l2_ctrl_g_ctrl(sd->plfreq));
+		setlightfreq(gspca_dev, v4l2_ctrl_g_ctrl(sd->plfreq),
+			     sd->dynfps && v4l2_ctrl_g_ctrl(sd->dynfps));
 
 	switch (sd->sensor) {
 	case SENSOR_ADCM2700:
@@ -6808,7 +6982,17 @@ static int sd_start(struct gspca_dev *gspca_dev)
 		reg_w(gspca_dev, 0x40, 0x0117);
 		break;
 	case SENSOR_HV7131R:
-		setexposure(gspca_dev, v4l2_ctrl_g_ctrl(sd->exposure));
+		exposure = v4l2_ctrl_g_ctrl(sd->exposure);
+		freq = v4l2_ctrl_g_ctrl(sd->plfreq);
+		/*
+		 * The auto exposure does not come back from above its limit,
+		 * so do not start there with a value left from another mode.
+		 */
+		if (v4l2_ctrl_g_ctrl(sd->autogain) &&
+		    !v4l2_ctrl_g_ctrl(sd->dynfps))
+			exposure = min_t(s32, exposure,
+				hv7131r_max_exposure(gspca_dev, freq) >> 7);
+		setexposure(gspca_dev, exposure);
 		reg_w(gspca_dev, 0x00, ZC3XX_R1A7_CALCGLOBALMEAN);
 		break;
 	case SENSOR_GC0305:
@@ -6926,6 +7110,20 @@ static int sd_int_pkt_scan(struct gspca_dev *gspca_dev,
 }
 #endif
 
+/* the frame rate only depends on the mode */
+static void sd_get_streamparm(struct gspca_dev *gspca_dev,
+			struct v4l2_streamparm *parm)
+{
+	struct v4l2_fract *tpf = &parm->parm.capture.timeperframe;
+	const struct framerates *rates = gspca_dev->cam.mode_framerates;
+
+	tpf->numerator = 1;
+	if (rates)
+		tpf->denominator = rates[gspca_dev->curr_mode].rates[0];
+	else	/* same guess as the gspca core */
+		tpf->denominator = gspca_dev->pixfmt.width >= 640 ? 15 : 30;
+}
+
 static const struct sd_desc sd_desc = {
 	.name = KBUILD_MODNAME,
 	.config = sd_config,
@@ -6937,6 +7135,8 @@ static const struct sd_desc sd_desc = {
 	.pkt_scan = sd_pkt_scan,
 	.get_jcomp = sd_get_jcomp,
 	.set_jcomp = sd_set_jcomp,
+	.get_streamparm = sd_get_streamparm,
+	.set_streamparm = sd_get_streamparm,
 #if IS_ENABLED(CONFIG_INPUT)
 	.int_pkt_scan = sd_int_pkt_scan,
 #endif
