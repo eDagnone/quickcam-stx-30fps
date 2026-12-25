@@ -62,12 +62,22 @@ matched the unscaled measurements to within 1%.
 
 ## Use
 
-    make
-    sudo rmmod gspca_zc3xx; sudo insmod ./gspca_zc3xx.ko   # until reboot
-    sudo make install                                      # permanent
+To try it until the next reboot:
 
-`make install` is for the running kernel only: run it again after a kernel
-update. `sudo make uninstall` goes back to the stock driver.
+    make
+    sudo rmmod gspca_zc3xx; sudo insmod ./gspca_zc3xx.ko
+
+To install it for good, with `dkms` and the kernel headers installed:
+
+    sudo make install
+
+This covers every installed kernel, and DKMS rebuilds the module when a kernel
+is updated. If a new kernel changes the structures shared with `gspca_main`,
+`tools/check-abi.sh` makes that build fail and the stock driver is used.
+`sudo make uninstall` goes back to the stock driver.
+
+After a change, raise the version in `dkms.conf` and `Makefile`, or run
+`sudo make uninstall` first: DKMS does not rebuild a version it already has.
 
 Applications have to ask for a fast mode; many default to 640x480:
 
