@@ -18,6 +18,7 @@ MODULE_LICENSE("GPL");
 
 static int force_sensor = -1;
 
+#define START_FRAMES 10		/* most frames to drop at stream start */
 #define REG08_DEF 3		/* default JPEG compression (75%) */
 #include "zc3xx-reg.h"
 
@@ -47,11 +48,24 @@ struct sd {
 	/* packet scan state */
 	u8 hdr_skip;		/* bytes of the frame header still to skip */
 	bool pending_ff;	/* the last packet ended with 0xff */
+	u8 start_frames;	/* most frames still to drop at stream start */
+	u16 start_gap;		/* ms, a longer time between frames is a gap */
+	u16 hdr_time;		/* timestamp of the current frame, in ms */
+	u16 last_time;		/* and of the one before, at stream start */
 
 	/* HV7131R auto gain. The exposures are in sensor clocks */
 	u8 hv_gain;		/* current sensor gain */
 	u32 hv_limit;		/* longest exposure at full frame rate */
 	u32 hv_step;		/* flicker period or 0 */
+
+	/* HV7131R line blanking, see hv7131r_auto_hblank() */
+	u16 hblank;		/* current value */
+	u16 pkt_size;		/* size of a full packet */
+	u8 idle_polls;		/* polls without a frame */
+	u8 calm_polls;		/* polls with a low load */
+	int full_run;		/* full packets in a row, up to now */
+	int load;		/* longest run since the last poll */
+	int frame_done;		/* any complete frame since the last poll? */
 
 	u8 bridge;
 	u8 sensor;		/* Type of image sensor chip */
@@ -5855,11 +5869,38 @@ static bool is_scaled(struct gspca_dev *gspca_dev)
 	return gspca_dev->cam.cam_mode[gspca_dev->curr_mode].priv;
 }
 
+/*
+ * Register 08: bits 1-2 select the quantization tables, and bit 0 keeps more of
+ * the small coefficients. Bit 0 does not change the tables in the JPEG header.
+ *
+ * The bridge has no memory for a frame, only a small FIFO, so the blocks have
+ * to be sent as fast as the sensor lines are read. On the HV7131R, with 768
+ * bytes per ms on USB, this leaves for each 16x8 pixels:
+ *	scaled:		44 (320x240) to 60 bytes (128x96)
+ *	unscaled:	26 (352x288), 25 (416x304) or 22 bytes (640 wide)
+ * When a scene needs more, the FIFO overflows and frames are lost, or none
+ * comes out at all. Reacting to an overflow is too late, so at the lowest
+ * quality (the default) use what fits even with noise on the whole picture:
+ *	bit 0 set:			up to 40 scaled, 26 unscaled
+ *	bit 0 clear:			up to 23 unscaled
+ *	and without edge enhancement:	up to 20 unscaled
+ * The higher qualities may lose frames in detailed scenes.
+ */
 static void setquality(struct gspca_dev *gspca_dev)
 {
 	struct sd *sd = (struct sd *) gspca_dev;
-	jpeg_set_qual(sd->jpeg_hdr, jpeg_qual[sd->reg08 >> 1]);
-	reg_w(gspca_dev, sd->reg08, ZC3XX_R008_CLOCKSETTING);
+	u8 reg08 = sd->reg08;
+	bool edges = true;
+
+	if (sd->sensor == SENSOR_HV7131R) {
+		if (reg08 >> 1 == 0 && !is_scaled(gspca_dev)) {
+			reg08 &= ~0x01;
+			edges = false;
+		}
+		reg_w(gspca_dev, edges ? 0x03 : 0x02, ZC3XX_R1C5_SHARPNESSMODE);
+	}
+	jpeg_set_qual(sd->jpeg_hdr, jpeg_qual[reg08 >> 1]);
+	reg_w(gspca_dev, reg08, ZC3XX_R008_CLOCKSETTING);
 }
 
 struct hv7131r_window {
@@ -5880,15 +5921,33 @@ static void hv7131r_get_window(struct gspca_dev *gspca_dev,
 	win->height = win->out_height + margin;
 }
 
+#define HV7131R_HBLANK_MIN 208	/* the lowest value the sensor accepts */
+#define HV7131R_HBLANK_MAX 336
+
+static void hv7131r_set_hblank(struct gspca_dev *gspca_dev, u16 hblank)
+{
+	struct sd *sd = (struct sd *) gspca_dev;
+
+	/* in this order it is never too low in between */
+	if (hblank < sd->hblank) {
+		i2c_write(gspca_dev, 0x21, hblank & 0xff, 0x00);
+		i2c_write(gspca_dev, 0x20, hblank >> 8, 0x00);
+	} else {
+		i2c_write(gspca_dev, 0x20, hblank >> 8, 0x00);
+		i2c_write(gspca_dev, 0x21, hblank & 0xff, 0x00);
+	}
+	sd->hblank = hblank;
+}
+
 /*
  * Sensor clocks per frame, from the data sheet, for SCTRA = 0x0c (black level
- * calibration on, vblank of 8 in clocks) and hblank = 208, which is the lowest
- * value the sensor accepts. The clock is 12 MHz when scaling, else 6 MHz.
+ * calibration on, vblank of 8 in clocks) and the lowest hblank. The clock is 12 MHz when scaling, else 6 MHz.
  * An integration time longer than this stretches the frame.
  */
 static u32 hv7131r_frame_clocks(const struct hv7131r_window *win)
 {
-	return (win->height + 2) * (win->width + 208) + 4 * (208 + 512) + 8;
+	return (win->height + 2) * (win->width + HV7131R_HBLANK_MIN) +
+		4 * (HV7131R_HBLANK_MIN + 512) + 8;
 }
 
 /* Set the window for the current mode. The init tables have it at full size */
@@ -5928,6 +5987,48 @@ static void hv7131r_set_window(struct gspca_dev *gspca_dev)
 	i2c_write(gspca_dev, 0x15, win.height & 0xff, 0x00);
 	i2c_write(gspca_dev, 0x16, win.width >> 8, 0x00);
 	i2c_write(gspca_dev, 0x17, win.width & 0xff, 0x00);
+	hv7131r_set_hblank(gspca_dev, HV7131R_HBLANK_MIN);
+}
+
+/*
+ * Safety net for setquality(): lower the frame rate a little rather than lose
+ * frames, when a scene has too many details even for the lowest quality.
+ *
+ * When the FIFO fills up, all the packets are full. Up to about 10 ms of them
+ * in a row is normal, and overflows were seen from 13 ms on. So make the lines
+ * longer above that, which gives more time to send the same data.
+ */
+#define LOAD_LOW 6
+#define LOAD_HIGH 10
+#define LOAD_OVERFLOW 1000	/* a frame without end */
+
+static void hv7131r_auto_hblank(struct gspca_dev *gspca_dev)
+{
+	struct sd *sd = (struct sd *) gspca_dev;
+	int load = xchg(&sd->load, 0);
+	int hblank = sd->hblank;
+
+	if (xchg(&sd->frame_done, 0))
+		sd->idle_polls = 0;
+	else if (sd->idle_polls < 4)
+		sd->idle_polls++;
+
+	if (load > LOAD_LOW || sd->idle_polls)
+		sd->calm_polls = 0;
+	else
+		sd->calm_polls++;
+
+	if (sd->idle_polls == 4) {	/* nothing comes out any more */
+		hblank = HV7131R_HBLANK_MAX;
+	} else if (load > LOAD_HIGH) {
+		hblank += load >= LOAD_OVERFLOW ? 32 : 16;
+	} else if (sd->calm_polls >= 50) {
+		sd->calm_polls = 0;
+		hblank -= 16;
+	}
+	hblank = clamp(hblank, HV7131R_HBLANK_MIN, HV7131R_HBLANK_MAX);
+	if (hblank != sd->hblank)
+		hv7131r_set_hblank(gspca_dev, hblank);
 }
 
 /*
@@ -6147,12 +6248,14 @@ static void setautogain(struct gspca_dev *gspca_dev, s32 val)
 }
 
 /*
- * Initial bit rate control value. The HV7131R modes are fast enough to
- * overflow the FIFO at once in a detailed or noisy scene, so start enabled.
+ * Initial bit rate control value. On the HV7131R it stays at this value: with
+ * 0 (disabled) and from about 0x60 on the FIFO overflows more, and all the
+ * values below that give the same frame size. See setquality() for what does
+ * change it.
  */
 static u8 brc_start(struct sd *sd)
 {
-	return sd->sensor == SENSOR_HV7131R ? 0x32 : 0;
+	return sd->sensor == SENSOR_HV7131R ? 0x10 : 0;
 }
 
 /*
@@ -6166,15 +6269,15 @@ static void transfer_update(struct work_struct *work)
 	int change, good, wait, polls = 0;
 	u8 reg07, reg11;
 
-	/* as set by sd_start before starting us */
-	reg07 = brc_start(sd);
+	/* reg07 gets set to 0 by sd_start before starting us */
+	reg07 = 0;
 
 	/*
 	 * Number of polls without overflow before allowing more bytes. An
 	 * overflow costs a few frames, so when relaxing leads to one, wait
 	 * longer before trying again (doubling up to 64 s).
 	 */
-	wait = reg07 ? 40 : 10;
+	wait = 10;
 
 	good = 0;
 	while (1) {
@@ -6189,8 +6292,20 @@ static void transfer_update(struct work_struct *work)
 		if (!gspca_dev->present || !gspca_dev->streaming)
 			break;
 
-		/* Bit 0 of register 11 indicates FIFO overflow */
 		gspca_dev->usb_err = 0;
+		if (sd->sensor == SENSOR_HV7131R) {
+			/* the bit rate is fixed, see setquality() */
+			hv7131r_auto_hblank(gspca_dev);
+			if (++polls % 4 == 0 && sd->autogain->cur.val &&
+			    !sd->dynfps->cur.val)
+				hv7131r_auto_gain(gspca_dev);
+			if (gspca_dev->usb_err < 0)
+				break;
+			mutex_unlock(&gspca_dev->usb_lock);
+			continue;
+		}
+
+		/* Bit 0 of register 11 indicates FIFO overflow */
 		reg11 = reg_r(gspca_dev, 0x0011);
 		if (gspca_dev->usb_err)
 			break;
@@ -6224,13 +6339,6 @@ static void transfer_update(struct work_struct *work)
 			gspca_dev->usb_err = 0;
 			reg_w(gspca_dev, reg07, 0x0007);
 			if (gspca_dev->usb_err)
-				break;
-		}
-
-		if (sd->sensor == SENSOR_HV7131R && ++polls % 4 == 0 &&
-		    sd->autogain->cur.val && !sd->dynfps->cur.val) {
-			hv7131r_auto_gain(gspca_dev);
-			if (gspca_dev->usb_err < 0)
 				break;
 		}
 		mutex_unlock(&gspca_dev->usb_lock);
@@ -6686,6 +6794,10 @@ static int sd_init_controls(struct gspca_dev *gspca_dev)
 		[SENSOR_TAS5130C] =	3,
 	};
 
+	/* the highest quality that does not lose frames, see setquality() */
+	if (sd->sensor == SENSOR_HV7131R)
+		sd->reg08 = 0x01;
+
 	gspca_dev->vdev.ctrl_handler = hdl;
 	v4l2_ctrl_handler_init(hdl, 10);
 	sd->brightness = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
@@ -6713,7 +6825,7 @@ static int sd_init_controls(struct gspca_dev *gspca_dev)
 	sd->jpegqual = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
 			V4L2_CID_JPEG_COMPRESSION_QUALITY,
 			jpeg_qual[0], jpeg_qual[ARRAY_SIZE(jpeg_qual) - 1], 1,
-			jpeg_qual[REG08_DEF >> 1]);
+			jpeg_qual[sd->reg08 >> 1]);
 	if (sd->sensor == SENSOR_HV7131R) {
 		sd->hv_gain = HV7131R_GAIN_MIN;
 		sd->gain = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
@@ -6945,7 +7057,8 @@ static int sd_pre_start(struct gspca_dev *gspca_dev)
 static int sd_start(struct gspca_dev *gspca_dev)
 {
 	struct sd *sd = (struct sd *) gspca_dev;
-	int mode;
+	struct usb_host_interface *alt;
+	int mode, frame_ms;
 	s32 exposure;
 	static const struct usb_action *init_tb[SENSOR_MAX][2] = {
 	[SENSOR_ADCM2700] =
@@ -6990,6 +7103,28 @@ static int sd_start(struct gspca_dev *gspca_dev)
 
 	sd->hdr_skip = 0;
 	sd->pending_ff = false;
+	sd->full_run = 0;
+	sd->load = 0;
+	sd->idle_polls = 0;
+	sd->calm_polls = 0;
+	alt = usb_altnum_to_altsetting(
+			usb_ifnum_to_if(gspca_dev->dev, gspca_dev->iface),
+			gspca_dev->alt);
+	sd->pkt_size = alt ? usb_endpoint_maxp(&alt->endpoint[0].desc) : 0;
+	sd->start_frames = 0;
+	if (sd->sensor == SENSOR_HV7131R) {
+		frame_ms = 1000 /
+			hv7131r_framerates[gspca_dev->curr_mode].rates[0];
+		/* a long manual exposure, in 128 clocks units, stretches it */
+		if (!v4l2_ctrl_g_ctrl(sd->autogain))
+			frame_ms = max_t(int, frame_ms,
+					 v4l2_ctrl_g_ctrl(sd->exposure) * 128 /
+					 (is_scaled(gspca_dev) ? 12000 : 6000));
+		sd->start_gap = frame_ms * 3 / 2;
+		/* the auto exposure may use any frame time with dynfps */
+		if (!v4l2_ctrl_g_ctrl(sd->dynfps))
+			sd->start_frames = START_FRAMES;
+	}
 
 	/* create the JPEG header */
 	jpeg_define(sd->jpeg_hdr, gspca_dev->pixfmt.height,
@@ -7076,7 +7211,7 @@ static int sd_start(struct gspca_dev *gspca_dev)
 		break;
 	}
 	setquality(gspca_dev);
-	/* transfer_update will change it if needed */
+	/* for the other sensors, transfer_update will change it if needed */
 	reg_w(gspca_dev, brc_start(sd), 0x0007);
 	if (sd->plfreq)
 		setlightfreq(gspca_dev, v4l2_ctrl_g_ctrl(sd->plfreq),
@@ -7156,7 +7291,7 @@ static void sd_stop0(struct gspca_dev *gspca_dev)
  *	ff d8 ff fe 00 0e 00 00 ss ss 00 01 ww ww hh hh pp pp
  *	- 'ss ss' is the frame sequence number (BE)
  *	- 'ww ww' and 'hh hh' are the window dimensions (BE)
- *	- 'pp pp' is the packet sequence number (BE)
+ *	- 'pp pp' is a timestamp in ms (BE)
  * and with one more byte after the end of image marker (ff d9).
  *
  * A frame often starts and ends with a packet, but not when the webcam is
@@ -7166,21 +7301,59 @@ static void sd_stop0(struct gspca_dev *gspca_dev)
  */
 #define ZC3XX_FRAME_HDR_SZ 18
 
+/*
+ * The video already runs while sd_start sets the registers, with nobody reading
+ * it, so the first frames are old ones left in the FIFO and some are missing
+ * after them. Drop frames until two of them come without a gap.
+ */
+static void drop_start_frame(struct gspca_dev *gspca_dev)
+{
+	struct sd *sd = (struct sd *) gspca_dev;
+	u16 elapsed = sd->hdr_time - sd->last_time;
+
+	sd->last_time = sd->hdr_time;
+	/* there is no last time for the first frame */
+	if (sd->start_frames < START_FRAMES && elapsed <= sd->start_gap) {
+		sd->start_frames = 0;
+		return;
+	}
+	sd->start_frames--;
+	gspca_dev->last_packet_type = DISCARD_PACKET;
+}
+
+static void start_frame(struct gspca_dev *gspca_dev)
+{
+	struct sd *sd = (struct sd *) gspca_dev;
+
+	/* if there is a frame without end, this drops it */
+	if (gspca_dev->last_packet_type == INTER_PACKET)
+		WRITE_ONCE(sd->load, LOAD_OVERFLOW);
+	gspca_frame_add(gspca_dev, FIRST_PACKET, sd->jpeg_hdr, JPEG_HDR_SZ);
+}
+
 static void sd_pkt_scan(struct gspca_dev *gspca_dev,
 			u8 *data,
 			int len)
 {
 	struct sd *sd = (struct sd *) gspca_dev;
 	static const u8 ff = 0xff;
-	int i, n;
+	int i;
+
+	sd->full_run = len == sd->pkt_size ? sd->full_run + 1 : 0;
+	if (sd->full_run > READ_ONCE(sd->load))
+		WRITE_ONCE(sd->load, sd->full_run);
 
 	/* i: number of bytes checked and not yet added to the frame */
 	for (i = 0; len > 0; ) {
 		if (sd->hdr_skip) {		/* i is 0 here */
-			n = min_t(int, sd->hdr_skip, len);
-			sd->hdr_skip -= n;
-			data += n;
-			len -= n;
+			/* the timestamp is in the last 2 bytes */
+			if (sd->hdr_skip <= 2)
+				sd->hdr_time = sd->hdr_time << 8 | data[0];
+			sd->hdr_skip--;
+			data++;
+			len--;
+			if (sd->hdr_skip == 0 && sd->start_frames)
+				drop_start_frame(gspca_dev);
 			continue;
 		}
 
@@ -7188,8 +7361,7 @@ static void sd_pkt_scan(struct gspca_dev *gspca_dev,
 			/* the last packet ended with 0xff, held back */
 			sd->pending_ff = false;
 			if (data[0] == 0xd8) {
-				gspca_frame_add(gspca_dev, FIRST_PACKET,
-						sd->jpeg_hdr, JPEG_HDR_SZ);
+				start_frame(gspca_dev);
 				sd->hdr_skip = ZC3XX_FRAME_HDR_SZ - 1;
 				continue;
 			}
@@ -7197,6 +7369,7 @@ static void sd_pkt_scan(struct gspca_dev *gspca_dev,
 			if (data[0] == 0xd9) {
 				gspca_frame_add(gspca_dev, LAST_PACKET,
 						data, 1);
+				WRITE_ONCE(sd->frame_done, 1);
 				data++;
 				len--;
 				continue;
@@ -7215,9 +7388,7 @@ static void sd_pkt_scan(struct gspca_dev *gspca_dev,
 
 		switch (data[i + 1]) {
 		case 0xd8:
-			/* if there is a frame without end, this drops it */
-			gspca_frame_add(gspca_dev, FIRST_PACKET,
-					sd->jpeg_hdr, JPEG_HDR_SZ);
+			start_frame(gspca_dev);
 			sd->hdr_skip = ZC3XX_FRAME_HDR_SZ;
 			data += i;
 			len -= i;
@@ -7225,6 +7396,7 @@ static void sd_pkt_scan(struct gspca_dev *gspca_dev,
 			break;
 		case 0xd9:
 			gspca_frame_add(gspca_dev, LAST_PACKET, data, i + 2);
+			WRITE_ONCE(sd->frame_done, 1);
 			data += i + 2;
 			len -= i + 2;
 			i = 0;

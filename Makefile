@@ -21,7 +21,7 @@ checked: all
 
 # Permanent install for all kernels, rebuilt by DKMS when they are updated.
 DKMS_NAME := gspca-zc3xx-stx
-DKMS_VER := 1.0
+DKMS_VER := 1.1
 DKMS_SRC := /usr/src/$(DKMS_NAME)-$(DKMS_VER)
 install:
 	install -d $(DKMS_SRC)/tools
@@ -36,7 +36,7 @@ uninstall:
 .PHONY: all clean checked install uninstall
 
 check:
-	sed -n '/^#define ZC3XX_FRAME_HDR_SZ/,/^}/p' zc3xx.c > tests/pkt_scan.inc
+	sed -n '/^#define ZC3XX_FRAME_HDR_SZ/,/^static int sd_set_jcomp/{/^static int sd_set_jcomp/!p}' zc3xx.c > tests/pkt_scan.inc
 	gcc -Wall -g -O1 -fsanitize=address,undefined -Itests -o tests/pkt_scan_test tests/pkt_scan_test.c
 	./tests/pkt_scan_test
 .PHONY: check

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Fuzz sd_pkt_scan() from zc3xx.c in userspace: frames cut into random packets
- * must come out whole, in order, with nothing added or lost.
+ * must come out whole, in order, with nothing added or lost, except for the
+ * first ones up to a gap in their timestamps.
  * Run with "make check".
  */
 #include <assert.h>
@@ -11,11 +12,24 @@
 #include <string.h>
 
 typedef unsigned char u8;
-#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+typedef unsigned short u16;
 #define JPEG_HDR_SZ 589
+#define START_FRAMES 10
+#define START_GAP 12
+#define LOAD_OVERFLOW 1000
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 enum gspca_packet_type { DISCARD_PACKET, FIRST_PACKET, INTER_PACKET, LAST_PACKET };
-struct gspca_dev { int last; };
-struct sd { struct gspca_dev gspca_dev; u8 hdr_skip; bool pending_ff; u8 jpeg_hdr[JPEG_HDR_SZ]; };
+struct gspca_dev { int last_packet_type; };
+struct sd {
+	struct gspca_dev gspca_dev;
+	u8 hdr_skip;
+	bool pending_ff;
+	u8 start_frames;
+	u16 start_gap, hdr_time, last_time, pkt_size;
+	int full_run, load, frame_done;
+	u8 jpeg_hdr[JPEG_HDR_SZ];
+};
 
 static u8 img[1 << 16], want[4][1 << 16];
 static int img_len, want_len[4], in, out;
@@ -27,12 +41,12 @@ static void gspca_frame_add(struct gspca_dev *g, enum gspca_packet_type type,
 	assert(len > 0);
 	if (type == FIRST_PACKET)
 		img_len = 0;
-	else if (g->last == DISCARD_PACKET || g->last == LAST_PACKET)
+	else if (g->last_packet_type == DISCARD_PACKET || g->last_packet_type == LAST_PACKET)
 		return;
 	assert(img_len + len < (int)sizeof(img));
 	memcpy(img + img_len, data, len);
 	img_len += len;
-	g->last = type;
+	g->last_packet_type = type;
 	if (type == LAST_PACKET) {
 		int k = out++ % 4;
 
@@ -54,8 +68,18 @@ int main(void)
 	for (int run = 0; run < 200000; run++) {
 		int n = 0, max = 1 + rand() % (rand() % 2 ? 8 : 768);
 
-		sd.hdr_skip = 0; sd.pending_ff = false; sd.gspca_dev.last = DISCARD_PACKET;
-		in = out = 0;
+		sd.hdr_skip = 0; sd.pending_ff = false; sd.gspca_dev.last_packet_type = DISCARD_PACKET;
+		/* half of the runs: gaps after the first frames, and maybe wrapping time */
+		int first = 0, gaps = rand() % 3, time = rand() & 0xffff;
+
+		sd.start_frames = rand() % 2 ? START_FRAMES : 0;
+		sd.start_gap = START_GAP;
+		sd.last_time = rand() & 0xffff;
+		if (sd.start_frames)
+			first = gaps + 1;	/* the first without a gap before it */
+		in = out = first;
+		sd.load = sd.frame_done = sd.full_run = 0;
+		sd.pkt_size = 768;
 		for (int f = 0; f < 4; f++) {
 			static const u8 h[8] = { 0xff, 0xd8, 0xff, 0xfe, 0, 0x0e };
 			int body = rand() % 300, w = 0;
@@ -63,6 +87,9 @@ int main(void)
 			memcpy(s + n, h, 8); n += 8;
 			for (int i = 0; i < 10; i++)	/* any value, markers too */
 				s[n++] = rand() % 3 ? rand() : (rand() % 2 ? 0xff : 0xd8 + rand() % 2);
+			time += f && f <= gaps ? START_GAP + 1 + rand() % 200 : rand() % (START_GAP + 1);
+			s[n - 2] = time >> 8;
+			s[n - 1] = time;
 			for (int i = 0; i < body; i++) {
 				u8 b = rand() % 4 ? rand() : 0xff;
 
@@ -75,7 +102,7 @@ int main(void)
 			want[f][w++] = 0xff; want[f][w++] = 0xd9;
 			memcpy(s + n, want[f], w); n += w; want_len[f] = w;
 			s[n++] = rand() % 4 ? 0x11 : rand();	/* extra byte */
-			in++;
+			in = 4;
 		}
 		for (int i = 0; i < n; ) {
 			int l = 1 + rand() % max;
@@ -89,7 +116,8 @@ int main(void)
 			i += l;
 		}
 		assert(out == 4);
-		frames += out;
+		assert(sd.frame_done && sd.load < LOAD_OVERFLOW);
+		frames += out - first;
 	}
 	printf("ok, %d frames\n", frames);
 	return 0;

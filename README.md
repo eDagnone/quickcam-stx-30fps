@@ -23,7 +23,8 @@ sensor's width x height that the mode covers.
 | 640x224 | 100% x 47%   | -         | 29.8        |
 | 640x480 | full         | 2 to 14.3 | 14.3        |
 
-The stock driver slows down as the light gets lower. Modes up to 320x240 go
+No frames are lost at these rates, see change 4. The stock driver slows down as
+the light gets lower. Modes up to 320x240 go
 through the bridge's 2:1 scaler, the others are unscaled.
 
 **640x480 at 30 fps is not possible with this hardware.** The bridge gives the
@@ -42,9 +43,22 @@ The ZC0301Plus data sheet has the same limit: "VGA @ 15fps, CIF/SIF up to 30".
    possible 16.4x. It is now raised automatically when the exposure is at its
    cap, and can be set with the `gain` control when `gain_automatic=0`. More
    gain also means more noise.
-4. **640x480 lost 2-3 frames every 2 s.** The bit rate control kept relaxing to
-   a setting that had just overflowed the FIFO. It now backs
-   off, and starts from the safe setting.
+4. **Detailed scenes lost frames, up to all of them.** The camera has no frame
+   memory, only a small FIFO, so each row of blocks must go over USB (768
+   bytes/ms) in the time its lines are read. At JPEG quality 75 a detailed scene
+   needs more than that in every mode. The driver only reacted to overflows, by
+   lowering a register that has no effect in the range used. Now:
+   - The default is quality 50, which fits in all the scaled modes even with
+     noise on the whole picture.
+   - At that quality the unscaled modes also drop more of the fine detail, and
+     have no edge enhancement, so they are a bit softer.
+   - If that is still too much (small text or noise all over the picture, from
+     416x304 up), the frame rate goes down instead: to 26 fps in 640x224 and
+     12.5 fps in 640x480 at worst. A sudden change to such a scene may still
+     lose a few frames in the first second.
+
+   For the previous picture quality, with the risk of losing frames:
+   `v4l2-ctl -c compression_quality=75`.
 5. **Back to back frames were glued together.** The parser only knew a frame
    end at the end of a packet and a frame start at the start of one. When the
    camera is late both are in the middle of the same packet. This broke 1.5% of
@@ -52,6 +66,9 @@ The ZC0301Plus data sheet has the same limit: "VGA @ 15fps, CIF/SIF up to 30".
    the parser in userspace.
 6. **Uneven frame delivery.** URBs carry 4 or 8 ms of data, not 32 ms, so 30
    fps no longer alternates between 32 and 64 ms.
+7. **Gaps after the first frames.** The camera already runs while it is being set
+   up, so the first frames were old ones with others missing after them. They
+   are now dropped until the frames are regular.
 
 Frame time in sensor clocks (6 MHz unscaled, 12 MHz scaled):
 
@@ -92,6 +109,16 @@ when the application has none free.
 - `tools/zcreg.py` reads and writes bridge and sensor registers during
   streaming. **Do not write bridge register 0x0b** (test mode): it hangs the
   chip until a USB reset. 0x300-0x302 access the EEPROM, so leave them alone.
+- What the driver called BRC (register 0x07) makes no difference to the frame
+  size from 0x01 to about 0x60, and leads to more overflows at 0 and above.
+- Bridge register 0x08: bits 1-2 = quantization tables (0: quality 50, 1: 75),
+  bit 0 = keep more small coefficients (same tables), bit 3 = no color (needs a
+  JPEG header with one component).
+- Bridge register 0x1c5: bit 0 = edge enhancement, about 10% of the frame size.
+- The last 2 bytes of the header of each frame are a timestamp in ms, handy to
+  find lost frames. The sequence number does not count them.
+- A FIFO that fills up shows as a run of full USB packets. Up to 10 in a row are
+  normal, and it overflowed after 13 or more.
 - Bridge register 0x02: bit 4 = scaler and 24 MHz clock, bits 0-1 = clock
   divider. Bit 2 halves the clock when scaling and does nothing otherwise.
 - What was tried to get 24 MHz without the scaler, without success: all values
@@ -107,8 +134,9 @@ when the application has none free.
 - USB alternate setting 7 (1023 bytes) was refused by the AMD 400 series xHCI
   controller for lack of bandwidth, and the failure left the endpoint unusable
   until a USB reset. The driver stays on setting 6, as the stock one does.
-- Only tested on one camera. For other sensors, only the back off of change 4
-  and the parser of change 5 are different.
+- Only tested on one camera. For other sensors, only the parser of change 5 is
+  different, and the bit rate control, which waits longer before it relaxes
+  after an overflow.
 
 ## License
 
