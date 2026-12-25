@@ -44,6 +44,10 @@ struct sd {
 
 	u8 reg08;		/* webcam compression quality */
 
+	/* packet scan state */
+	u8 hdr_skip;		/* bytes of the frame header still to skip */
+	bool pending_ff;	/* the last packet ended with 0xff */
+
 	/* HV7131R auto gain. The exposures are in sensor clocks */
 	u8 hv_gain;		/* current sensor gain */
 	u32 hv_limit;		/* longest exposure at full frame rate */
@@ -6984,6 +6988,9 @@ static int sd_start(struct gspca_dev *gspca_dev)
 			{tas5130c_Initial, tas5130c_InitialScale},
 	};
 
+	sd->hdr_skip = 0;
+	sd->pending_ff = false;
+
 	/* create the JPEG header */
 	jpeg_define(sd->jpeg_hdr, gspca_dev->pixfmt.height,
 			gspca_dev->pixfmt.width,
@@ -7144,37 +7151,94 @@ static void sd_stop0(struct gspca_dev *gspca_dev)
 	send_unknown(gspca_dev, sd->sensor);
 }
 
+/*
+ * The webcam sends JPEG frames without tables, each one with this header:
+ *	ff d8 ff fe 00 0e 00 00 ss ss 00 01 ww ww hh hh pp pp
+ *	- 'ss ss' is the frame sequence number (BE)
+ *	- 'ww ww' and 'hh hh' are the window dimensions (BE)
+ *	- 'pp pp' is the packet sequence number (BE)
+ * and with one more byte after the end of image marker (ff d9).
+ *
+ * A frame often starts and ends with a packet, but not when the webcam is
+ * late: then the end of a frame and the start of the next one are anywhere in
+ * the same packet, and may also be split between two packets. In the JPEG data
+ * 0xff is always followed by 0x00, so the markers can be safely searched for.
+ */
+#define ZC3XX_FRAME_HDR_SZ 18
+
 static void sd_pkt_scan(struct gspca_dev *gspca_dev,
 			u8 *data,
 			int len)
 {
 	struct sd *sd = (struct sd *) gspca_dev;
+	static const u8 ff = 0xff;
+	int i, n;
 
-	/* check the JPEG end of frame */
-	if (len >= 3
-	 && data[len - 3] == 0xff && data[len - 2] == 0xd9) {
-/*fixme: what does the last byte mean?*/
-		gspca_frame_add(gspca_dev, LAST_PACKET,
-					data, len - 1);
-		return;
+	/* i: number of bytes checked and not yet added to the frame */
+	for (i = 0; len > 0; ) {
+		if (sd->hdr_skip) {		/* i is 0 here */
+			n = min_t(int, sd->hdr_skip, len);
+			sd->hdr_skip -= n;
+			data += n;
+			len -= n;
+			continue;
+		}
+
+		if (sd->pending_ff) {
+			/* the last packet ended with 0xff, held back */
+			sd->pending_ff = false;
+			if (data[0] == 0xd8) {
+				gspca_frame_add(gspca_dev, FIRST_PACKET,
+						sd->jpeg_hdr, JPEG_HDR_SZ);
+				sd->hdr_skip = ZC3XX_FRAME_HDR_SZ - 1;
+				continue;
+			}
+			gspca_frame_add(gspca_dev, INTER_PACKET, &ff, 1);
+			if (data[0] == 0xd9) {
+				gspca_frame_add(gspca_dev, LAST_PACKET,
+						data, 1);
+				data++;
+				len--;
+				continue;
+			}
+		}
+
+		while (i < len && data[i] != 0xff)
+			i++;
+		if (i >= len - 1) {
+			if (i == len - 1) {	/* 0xff in the last byte */
+				sd->pending_ff = true;
+				len--;
+			}
+			break;
+		}
+
+		switch (data[i + 1]) {
+		case 0xd8:
+			/* if there is a frame without end, this drops it */
+			gspca_frame_add(gspca_dev, FIRST_PACKET,
+					sd->jpeg_hdr, JPEG_HDR_SZ);
+			sd->hdr_skip = ZC3XX_FRAME_HDR_SZ;
+			data += i;
+			len -= i;
+			i = 0;
+			break;
+		case 0xd9:
+			gspca_frame_add(gspca_dev, LAST_PACKET, data, i + 2);
+			data += i + 2;
+			len -= i + 2;
+			i = 0;
+			break;
+		case 0xff:
+			i++;
+			break;
+		default:
+			i += 2;
+			break;
+		}
 	}
-
-	/* check the JPEG start of a frame */
-	if (data[0] == 0xff && data[1] == 0xd8) {
-		/* put the JPEG header in the new frame */
-		gspca_frame_add(gspca_dev, FIRST_PACKET,
-			sd->jpeg_hdr, JPEG_HDR_SZ);
-
-		/* remove the webcam's header:
-		 * ff d8 ff fe 00 0e 00 00 ss ss 00 01 ww ww hh hh pp pp
-		 *	- 'ss ss' is the frame sequence number (BE)
-		 *	- 'ww ww' and 'hh hh' are the window dimensions (BE)
-		 *	- 'pp pp' is the packet sequence number (BE)
-		 */
-		data += 18;
-		len -= 18;
-	}
-	gspca_frame_add(gspca_dev, INTER_PACKET, data, len);
+	if (len > 0)
+		gspca_frame_add(gspca_dev, INTER_PACKET, data, len);
 }
 
 static int sd_set_jcomp(struct gspca_dev *gspca_dev,

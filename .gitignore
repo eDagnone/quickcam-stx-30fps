@@ -8,3 +8,5 @@ modules.order
 *.jpg
 *.mjpg
 __pycache__/
+tests/pkt_scan.inc
+tests/pkt_scan_test

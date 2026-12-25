@@ -21,3 +21,8 @@ uninstall:
 	rm -f /lib/modules/$(KVER)/updates/gspca_zc3xx.ko
 	depmod $(KVER)
 .PHONY: all clean install uninstall
+check:
+	sed -n '/^#define ZC3XX_FRAME_HDR_SZ/,/^}/p' zc3xx.c > tests/pkt_scan.inc
+	gcc -Wall -g -O1 -fsanitize=address,undefined -Itests -o tests/pkt_scan_test tests/pkt_scan_test.c
+	./tests/pkt_scan_test
+.PHONY: check

@@ -17,7 +17,7 @@ sensor's width x height that the mode covers.
 | 208x152 | 65% x 63%    | -         | 59.6        |
 | 256x192 | 80% x 80%    | -         | 41.4        |
 | 320x224 | 100% x 93%   | -         | 30.4        |
-| 320x240 | full         | 2 to 28.5 | 28.4        |
+| 320x240 | full         | 4 to 28.5 | 28.4        |
 | 352x288 | 55% x 60%    | -         | 35.1        |
 | 416x304 | 65% x 63%    | -         | 30.1        |
 | 640x224 | 100% x 47%   | -         | 29.8        |
@@ -45,7 +45,12 @@ The ZC0301Plus data sheet has the same limit: "VGA @ 15fps, CIF/SIF up to 30".
 4. **640x480 lost 2-3 frames every 2 s.** The bit rate control kept relaxing to
    a setting that had just overflowed the FIFO. It now backs
    off, and starts from the safe setting.
-5. **Uneven frame delivery.** URBs carry 4 or 8 ms of data, not 32 ms, so 30
+5. **Back to back frames were glued together.** The parser only knew a frame
+   end at the end of a packet and a frame start at the start of one. When the
+   camera is late both are in the middle of the same packet. This broke 1.5% of
+   the frames at 60 fps. Markers are now found anywhere. `make check` fuzzes
+   the parser in userspace.
+6. **Uneven frame delivery.** URBs carry 4 or 8 ms of data, not 32 ms, so 30
    fps no longer alternates between 32 and 64 ms.
 
 Frame time in sensor clocks (6 MHz unscaled, 12 MHz scaled):
@@ -92,5 +97,5 @@ when the application has none free.
 - USB alternate setting 7 (1023 bytes) was refused by the AMD 400 series xHCI
   controller for lack of bandwidth, and the failure left the endpoint unusable
   until a USB reset. The driver stays on setting 6, as the stock one does.
-- Only tested on one camera. Other sensors should only see the
-  back off of change 4.
+- Only tested on one camera. For other sensors, only the back off of change 4
+  and the parser of change 5 are different.
