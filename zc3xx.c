@@ -33,6 +33,7 @@ struct sd {
 	struct { /* autogain/exposure control cluster */
 		struct v4l2_ctrl *autogain;
 		struct v4l2_ctrl *exposure;
+		struct v4l2_ctrl *gain;	/* HV7131R only */
 	};
 	struct v4l2_ctrl *plfreq;
 	struct v4l2_ctrl *sharpness;
@@ -42,6 +43,11 @@ struct sd {
 	struct work_struct work;
 
 	u8 reg08;		/* webcam compression quality */
+
+	/* HV7131R auto gain. The exposures are in sensor clocks */
+	u8 hv_gain;		/* current sensor gain */
+	u32 hv_limit;		/* longest exposure at full frame rate */
+	u32 hv_step;		/* flicker period or 0 */
 
 	u8 bridge;
 	u8 sensor;		/* Type of image sensor chip */
@@ -92,31 +98,43 @@ static const struct v4l2_pix_format vga_mode[] = {
 /*
  * HV7131R modes. The bridge clocks the sensor at 24 MHz only when its 2:1
  * scaler is on, and at 12 MHz otherwise, so the full 640x480 array can not be
- * read faster than 14.3 fps unscaled. A smaller sensor window can: these add
- * unscaled modes cropped from the center, and a 320x224 mode that trims a few
- * lines from the scaled one to reach 30 fps.
+ * read faster than 14.3 fps unscaled. A smaller sensor window can, so all the
+ * modes but 320x240 and 640x480 are cropped from the center of the array.
  *
  * priv: 1 = scaled, 0 = unscaled (same meaning as in vga_mode)
  */
 #define HV7131R_MODE(w, h, scaled) \
 	{w, h, V4L2_PIX_FMT_JPEG, V4L2_FIELD_NONE, \
 		.bytesperline = w, \
-		.sizeimage = w * h * 3 / 8 + 590, \
+		/* small frames may need more than the usual 3 bits/pixel */ \
+		.sizeimage = w * h / 2 + 4096, \
 		.colorspace = V4L2_COLORSPACE_JPEG, \
 		.priv = scaled}
 static const struct v4l2_pix_format hv7131r_mode[] = {
+	HV7131R_MODE(128, 96, 1),
+	HV7131R_MODE(160, 120, 1),
+	HV7131R_MODE(176, 144, 1),
+	HV7131R_MODE(208, 152, 1),
+	HV7131R_MODE(256, 192, 1),
 	HV7131R_MODE(320, 224, 1),
 	HV7131R_MODE(320, 240, 1),
 	HV7131R_MODE(352, 288, 0),
 	HV7131R_MODE(416, 304, 0),
+	HV7131R_MODE(640, 224, 0),
 	HV7131R_MODE(640, 480, 0),
 };
 
 /* frame rates of the above, see hv7131r_frame_clocks() */
 static const struct framerates hv7131r_framerates[] = {
+	{ .rates = (const u8[]) {122}, .nrates = 1 },
+	{ .rates = (const u8[]) {88}, .nrates = 1 },
+	{ .rates = (const u8[]) {70}, .nrates = 1 },
+	{ .rates = (const u8[]) {60}, .nrates = 1 },
+	{ .rates = (const u8[]) {41}, .nrates = 1 },
 	{ .rates = (const u8[]) {30}, .nrates = 1 },
 	{ .rates = (const u8[]) {28}, .nrates = 1 },
 	{ .rates = (const u8[]) {35}, .nrates = 1 },
+	{ .rates = (const u8[]) {30}, .nrates = 1 },
 	{ .rates = (const u8[]) {30}, .nrates = 1 },
 	{ .rates = (const u8[]) {14}, .nrates = 1 },
 };
@@ -5913,7 +5931,8 @@ static void hv7131r_set_window(struct gspca_dev *gspca_dev)
  * flicker filter it has to be a multiple of the flicker period; accept a frame
  * up to 1% longer if that gives one more period.
  */
-static u32 hv7131r_max_exposure(struct gspca_dev *gspca_dev, s32 freq)
+static u32 hv7131r_max_exposure(struct gspca_dev *gspca_dev, s32 freq,
+				u32 *period)
 {
 	struct hv7131r_window win;
 	u32 clk = is_scaled(gspca_dev) ? 12000000 : 6000000;
@@ -5921,10 +5940,60 @@ static u32 hv7131r_max_exposure(struct gspca_dev *gspca_dev, s32 freq)
 
 	hv7131r_get_window(gspca_dev, &win);
 	max = hv7131r_frame_clocks(&win);
+	*period = 0;
 	if (freq == V4L2_CID_POWER_LINE_FREQUENCY_DISABLED)
 		return max;
 	step = clk / (freq == V4L2_CID_POWER_LINE_FREQUENCY_50HZ ? 100 : 120);
+	if (max + max / 100 < step)	/* too fast to avoid the flicker */
+		return max;
+	*period = step;
 	return (max + max / 100) / step * step;
+}
+
+/* sensor gain = 0.5 + value / 16 */
+#define HV7131R_GAIN_MIN	0x0b	/* as set by the init tables */
+#define HV7131R_GAIN_MAX	0xff
+
+static void hv7131r_set_gain(struct gspca_dev *gspca_dev, u8 gain)
+{
+	struct sd *sd = (struct sd *) gspca_dev;
+
+	sd->hv_gain = gain;
+	i2c_write(gspca_dev, 0x30, gain, 0x00);
+}
+
+/*
+ * The bridge does the auto exposure, but it only acts on the exposure time,
+ * which is short at high frame rates. When it is at its limit and the picture
+ * is still dark, raise the sensor gain. When the exposure gets shorter, trade
+ * gain for exposure to have less noise.
+ */
+static void hv7131r_auto_gain(struct gspca_dev *gspca_dev)
+{
+	struct sd *sd = (struct sd *) gspca_dev;
+	u32 exposure, step;
+	int gain, luma;
+
+	luma = reg_r(gspca_dev, ZC3XX_R1A6_YMEANAFTERAE); /* target is 120 */
+	exposure = (i2c_read(gspca_dev, 0x25) & 0xff) << 16;
+	exposure |= (i2c_read(gspca_dev, 0x26) & 0xff) << 8;
+	if (gspca_dev->usb_err < 0 || exposure == 0)
+		return;
+
+	gain = sd->hv_gain + 8;
+	step = sd->hv_step ? sd->hv_step : exposure / 4;
+	if (exposure + step / 2 > sd->hv_limit) {
+		if (luma < 48)
+			gain *= 2;
+		else if (luma < 96)
+			gain = gain * 5 / 4;
+	}
+	if (exposure + step <= sd->hv_limit)
+		gain = gain * (exposure >> 8) / ((exposure + step) >> 8);
+
+	gain = clamp(gain - 8, HV7131R_GAIN_MIN, HV7131R_GAIN_MAX);
+	if (gain != sd->hv_gain)
+		hv7131r_set_gain(gspca_dev, gain);
 }
 
 /* Matches the sensor's internal frame rate to the lighting frequency.
@@ -6049,9 +6118,12 @@ static void setlightfreq(struct gspca_dev *gspca_dev, s32 val, bool dynfps)
 		break;
 	case SENSOR_HV7131R:
 		/* the limits in the tables go down to 4 fps, or 2 at 640x480 */
-		if (dynfps)
+		if (dynfps) {
+			hv7131r_set_gain(gspca_dev, HV7131R_GAIN_MIN);
 			break;
-		limit = hv7131r_max_exposure(gspca_dev, val);
+		}
+		limit = hv7131r_max_exposure(gspca_dev, val, &sd->hv_step);
+		sd->hv_limit = limit;
 		reg_w(gspca_dev, limit >> 16, ZC3XX_R190_EXPOSURELIMITHIGH);
 		reg_w(gspca_dev, (limit >> 8) & 0xff,
 		      ZC3XX_R191_EXPOSURELIMITMID);
@@ -6071,6 +6143,15 @@ static void setautogain(struct gspca_dev *gspca_dev, s32 val)
 }
 
 /*
+ * Initial bit rate control value. The HV7131R modes are fast enough to
+ * overflow the FIFO at once in a detailed or noisy scene, so start enabled.
+ */
+static u8 brc_start(struct sd *sd)
+{
+	return sd->sensor == SENSOR_HV7131R ? 0x32 : 0;
+}
+
+/*
  * Update the transfer parameters.
  * This function is executed from a work queue.
  */
@@ -6078,18 +6159,18 @@ static void transfer_update(struct work_struct *work)
 {
 	struct sd *sd = container_of(work, struct sd, work);
 	struct gspca_dev *gspca_dev = &sd->gspca_dev;
-	int change, good, wait;
+	int change, good, wait, polls = 0;
 	u8 reg07, reg11;
 
-	/* reg07 gets set to 0 by sd_start before starting us */
-	reg07 = 0;
+	/* as set by sd_start before starting us */
+	reg07 = brc_start(sd);
 
 	/*
 	 * Number of polls without overflow before allowing more bytes. An
 	 * overflow costs a few frames, so when relaxing leads to one, wait
-	 * longer before trying again (1 s, doubling up to 64 s).
+	 * longer before trying again (doubling up to 64 s).
 	 */
-	wait = 10;
+	wait = reg07 ? 40 : 10;
 
 	good = 0;
 	while (1) {
@@ -6139,6 +6220,13 @@ static void transfer_update(struct work_struct *work)
 			gspca_dev->usb_err = 0;
 			reg_w(gspca_dev, reg07, 0x0007);
 			if (gspca_dev->usb_err)
+				break;
+		}
+
+		if (sd->sensor == SENSOR_HV7131R && ++polls % 4 == 0 &&
+		    sd->autogain->cur.val && !sd->dynfps->cur.val) {
+			hv7131r_auto_gain(gspca_dev);
+			if (gspca_dev->usb_err < 0)
 				break;
 		}
 		mutex_unlock(&gspca_dev->usb_lock);
@@ -6494,6 +6582,8 @@ static int zcxx_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 		gspca_dev->usb_err = 0;
 		if (ctrl->val && sd->exposure && gspca_dev->streaming)
 			sd->exposure->val = getexposure(gspca_dev);
+		if (ctrl->val && sd->gain)
+			sd->gain->val = sd->hv_gain;
 		return gspca_dev->usb_err;
 	}
 	return -EINVAL;
@@ -6541,6 +6631,8 @@ static int zcxx_s_ctrl(struct v4l2_ctrl *ctrl)
 		setautogain(gspca_dev, ctrl->val);
 		if (!gspca_dev->usb_err && !ctrl->val && sd->exposure)
 			setexposure(gspca_dev, sd->exposure->val);
+		if (!gspca_dev->usb_err && !ctrl->val && sd->gain)
+			hv7131r_set_gain(gspca_dev, sd->gain->val);
 		break;
 	case V4L2_CID_POWER_LINE_FREQUENCY:
 		setlightfreq(gspca_dev, ctrl->val,
@@ -6591,7 +6683,7 @@ static int sd_init_controls(struct gspca_dev *gspca_dev)
 	};
 
 	gspca_dev->vdev.ctrl_handler = hdl;
-	v4l2_ctrl_handler_init(hdl, 9);
+	v4l2_ctrl_handler_init(hdl, 10);
 	sd->brightness = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
 			V4L2_CID_BRIGHTNESS, 0, 255, 1, 128);
 	sd->contrast = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
@@ -6618,15 +6710,22 @@ static int sd_init_controls(struct gspca_dev *gspca_dev)
 			V4L2_CID_JPEG_COMPRESSION_QUALITY,
 			jpeg_qual[0], jpeg_qual[ARRAY_SIZE(jpeg_qual) - 1], 1,
 			jpeg_qual[REG08_DEF >> 1]);
-	if (sd->sensor == SENSOR_HV7131R)
+	if (sd->sensor == SENSOR_HV7131R) {
+		sd->hv_gain = HV7131R_GAIN_MIN;
+		sd->gain = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
+			V4L2_CID_GAIN, 0, HV7131R_GAIN_MAX, 1,
+			HV7131R_GAIN_MIN);
 		sd->dynfps = v4l2_ctrl_new_std(hdl, &zcxx_ctrl_ops,
 			V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1, 0);
+	}
 	if (hdl->error) {
 		pr_err("Could not initialize controls\n");
 		return hdl->error;
 	}
 	v4l2_ctrl_cluster(3, &sd->gamma);
-	if (sd->sensor == SENSOR_HV7131R || sd->sensor == SENSOR_OV7620)
+	if (sd->sensor == SENSOR_HV7131R)
+		v4l2_ctrl_auto_cluster(3, &sd->autogain, 0, true);
+	else if (sd->sensor == SENSOR_OV7620)
 		v4l2_ctrl_auto_cluster(2, &sd->autogain, 0, true);
 	return 0;
 }
@@ -6813,12 +6912,6 @@ static int sd_init(struct gspca_dev *gspca_dev)
 		cam->cam_mode = hv7131r_mode;
 		cam->nmodes = ARRAY_SIZE(hv7131r_mode);
 		cam->mode_framerates = hv7131r_framerates;
-		/*
-		 * Frames are timestamped and delivered when an URB completes.
-		 * The default of 32 ms per URB makes a steady 33 ms period
-		 * stutter between 32 and 64 ms.
-		 */
-		cam->npkt = 8;
 	}
 
 	/* switch off the led */
@@ -6831,8 +6924,17 @@ static int sd_pre_start(struct gspca_dev *gspca_dev)
 	struct sd *sd = (struct sd *) gspca_dev;
 	gspca_dev->cam.needs_full_bandwidth = (sd->reg08 >= 4) ? 1 : 0;
 	/* at 30 fps the estimated bandwidth is too low for detailed scenes */
-	if (sd->sensor == SENSOR_HV7131R)
+	if (sd->sensor == SENSOR_HV7131R) {
 		gspca_dev->cam.needs_full_bandwidth = 1;
+		/*
+		 * Frames are timestamped and delivered when an URB completes.
+		 * The default of 32 ms per URB makes a steady 33 ms period
+		 * stutter between 32 and 64 ms.
+		 */
+		gspca_dev->cam.npkt =
+			hv7131r_framerates[gspca_dev->curr_mode].rates[0] > 50 ?
+									4 : 8;
+	}
 	return 0;
 }
 
@@ -6840,7 +6942,7 @@ static int sd_start(struct gspca_dev *gspca_dev)
 {
 	struct sd *sd = (struct sd *) gspca_dev;
 	int mode;
-	s32 exposure, freq;
+	s32 exposure;
 	static const struct usb_action *init_tb[SENSOR_MAX][2] = {
 	[SENSOR_ADCM2700] =
 			{adcm2700_Initial, adcm2700_InitialScale},
@@ -6967,8 +7069,8 @@ static int sd_start(struct gspca_dev *gspca_dev)
 		break;
 	}
 	setquality(gspca_dev);
-	/* Start with BRC disabled, transfer_update will enable it if needed */
-	reg_w(gspca_dev, 0x00, 0x0007);
+	/* transfer_update will change it if needed */
+	reg_w(gspca_dev, brc_start(sd), 0x0007);
 	if (sd->plfreq)
 		setlightfreq(gspca_dev, v4l2_ctrl_g_ctrl(sd->plfreq),
 			     sd->dynfps && v4l2_ctrl_g_ctrl(sd->dynfps));
@@ -6983,16 +7085,17 @@ static int sd_start(struct gspca_dev *gspca_dev)
 		break;
 	case SENSOR_HV7131R:
 		exposure = v4l2_ctrl_g_ctrl(sd->exposure);
-		freq = v4l2_ctrl_g_ctrl(sd->plfreq);
 		/*
 		 * The auto exposure does not come back from above its limit,
 		 * so do not start there with a value left from another mode.
 		 */
 		if (v4l2_ctrl_g_ctrl(sd->autogain) &&
 		    !v4l2_ctrl_g_ctrl(sd->dynfps))
-			exposure = min_t(s32, exposure,
-				hv7131r_max_exposure(gspca_dev, freq) >> 7);
+			exposure = min_t(s32, exposure, sd->hv_limit >> 7);
 		setexposure(gspca_dev, exposure);
+		/* the previous gain is a good start for the auto gain */
+		if (!v4l2_ctrl_g_ctrl(sd->dynfps))
+			hv7131r_set_gain(gspca_dev, sd->hv_gain);
 		reg_w(gspca_dev, 0x00, ZC3XX_R1A7_CALCGLOBALMEAN);
 		break;
 	case SENSOR_GC0305:

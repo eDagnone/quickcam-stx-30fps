@@ -6,7 +6,7 @@ size=${1:-640x480}; n=${2:-300}; dev=${3:-$(readlink -f /dev/v4l/by-id/usb-046d_
 tmp=$(mktemp); clip=${out:-$(mktemp)}
 trap 'rm -f "$tmp"; [ -n "$out" ] || rm -f "$clip"' EXIT
 v4l2-ctl -d "$dev" --set-fmt-video=width=${size%x*},height=${size#*x},pixelformat=JPEG \
-	--stream-mmap=8 --stream-count="$n" --stream-to="$clip" --verbose >"$tmp" 2>&1
+	--stream-mmap=32 --stream-count="$n" --stream-to="$clip" --verbose >"$tmp" 2>&1
 awk '/bytesused:/ { for (i = 1; i < NF; i++) {
 		if ($i == "ts:") t = $(i+1); if ($i == "seq:") s = $(i+1)
 		if ($i == "bytesused:") b = $(i+1) }
