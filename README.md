@@ -52,6 +52,8 @@ The ZC0301Plus data sheet has the same limit: "VGA @ 15fps, CIF/SIF up to 30".
    - The driver measures the USB load of each frame, and uses the best of six
      quality levels that fits, from 50 to 87. Ordinary scenes get 75 or 87. It
      goes down within a frame or two, and up in steps of 0.1 s or more.
+     Streams start at the highest level, for applications that keep only the
+     first frame.
    - If even the lowest level is too much (small text or noise all over the
      picture, in the 640 wide modes), the frame rate goes down instead: to 26 fps
      in 640x224 and 12.5 fps in 640x480 at worst.

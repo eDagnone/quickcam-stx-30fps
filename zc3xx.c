@@ -7126,7 +7126,11 @@ static int sd_pre_start(struct gspca_dev *gspca_dev)
 static void start_level(struct sd *sd, u8 min_level)
 {
 	sd->min_level = min_level;
-	sd->level = 1;		/* fits nearly always, and goes up from there */
+	/*
+	 * Most scenes fit at the highest level, and some applications keep only
+	 * the first frame. track_load() goes down at once if it is too much.
+	 */
+	sd->level = max(sd->reg08, min_level);
 	sd->want_level = sd->level;
 	sd->settle = 0;
 	sd->hdr_qual = 0xff;
